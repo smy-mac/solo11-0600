@@ -8,6 +8,7 @@ import re
 import stat
 import struct
 import threading
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,14 @@ DISK = 512 * MIB
 APPEND = 352 * MIB
 WINDOW = 8
 MAX_ID = (1 << 53) - 1
+FORK_GENERATION = 1
+FORK_PAUSE_STAGES = ('fork_snapshot', 'fork_selected', 'fork_copy_start',
+                     'fork_before_target', 'fork_before_create', 'fork_before_publish',
+                     'fork_before', 'fork_pause', 'fork_select', 'fork')
+FORK_COMMIT_STAGES = ('fork_committed', 'fork_persisted', 'fork_target_published',
+                      'fork_after_target', 'fork_after_publish', 'fork_after_commit',
+                      'fork_after_response_prep', 'fork_after', 'fork_published',
+                      'fork_complete', 'fork_done')
 FILE = re.compile(r'HEAD(?:\.tmp)?|[0-9]{1,16}\.(?:wal|cp)|[0-9]{1,16}-[0-9]{1,9}\.seg')
 HEADER = struct.Struct('>4sI32s')
 
@@ -50,6 +59,71 @@ def encode(value):
 
 def frame(tag, payload):
     return HEADER.pack(tag, len(payload), hashlib.sha256(payload).digest()) + payload
+
+
+def inventory(root):
+    """Regular managed files (actual lengths) in one data directory."""
+    result = {}
+    with os.scandir(root) as files:
+        for item in files:
+            if not FILE.fullmatch(item.name):
+                continue
+            try:
+                info = item.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise Corrupt(f'{item.name}:0: expected regular file')
+            result[item.name] = info.st_size
+            if len(result) > FILES:
+                raise Corrupt('directory:0: managed file limit exceeded')
+    return result
+
+
+def write_file(root, name, data, start=0):
+    root = Path(root)
+    with open(root / name, 'ab') as file:
+        if file.tell() != start:
+            raise OSError(f'{name}: unexpected append position')
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def sync_directory(root):
+    fd = os.open(Path(root), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_at(root, head):
+    root = Path(root)
+    write_file(root, 'HEAD.tmp', frame(b'DBH1', encode(head)))
+    os.replace(root / 'HEAD.tmp', root / 'HEAD')
+    sync_directory(root)
+
+
+def file_barrier(directory, poll_seconds=0.005, deadline_seconds=900):
+    """Controllable test barrier: arm with ``<stage>.arm``; the handler creates
+    ``<stage>.entered`` and blocks until ``<stage>.release`` appears."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def barrier(stage):
+        arm = directory / f'{stage}.arm'
+        if not arm.exists():
+            return
+        (directory / f'{stage}.entered').write_text(f'{os.getpid()} {stage}', encoding='utf-8')
+        release = directory / f'{stage}.release'
+        started = time.monotonic()
+        while not release.exists():
+            if time.monotonic() - started > deadline_seconds:
+                raise RuntimeError(f'controlled barrier {stage} was never released')
+            time.sleep(poll_seconds)
+
+    return barrier
 
 
 def unpack(file, tag, stop, limit):
@@ -144,6 +218,16 @@ class SegmentWriter:
         return name, start + HEADER.size, size
 
 
+class _DirectorySink:
+    """Minimal SegmentWriter sink writing frames into another directory."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+
+    def write(self, name, data, start=0):
+        write_file(self.root, name, data, start)
+
+
 class Store:
     def __init__(self, root, barrier=lambda stage: None):
         self.root = Path(root)
@@ -156,6 +240,8 @@ class Store:
         self.views = 0
         self.retired = set()
         self.reclaiming = set()
+        self.fork_claims = set()
+        self.fork_claim_lock = threading.Lock()
         self.lock = open(self.root / 'LOCK', 'ab')
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -165,41 +251,16 @@ class Store:
             raise
 
     def sync_dir(self):
-        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_directory(self.root)
 
     def inventory(self):
-        result = {}
-        with os.scandir(self.root) as files:
-            for item in files:
-                if not FILE.fullmatch(item.name):
-                    continue
-                try:
-                    info = item.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                if not stat.S_ISREG(info.st_mode):
-                    raise Corrupt(f'{item.name}:0: expected regular file')
-                result[item.name] = info.st_size
-                if len(result) > FILES:
-                    raise Corrupt('directory:0: managed file limit exceeded')
-        return result
+        return inventory(self.root)
 
     def write(self, name, data, start=0):
-        with open(self.root / name, 'ab') as file:
-            if file.tell() != start:
-                raise OSError(f'{name}: unexpected append position')
-            file.write(data)
-            file.flush()
-            os.fsync(file.fileno())
+        write_file(self.root, name, data, start)
 
     def publish(self, head):
-        self.write('HEAD.tmp', frame(b'DBH1', encode(head)))
-        os.replace(self.root / 'HEAD.tmp', self.root / 'HEAD')
-        self.sync_dir()
+        publish_at(self.root, head)
 
     def read_meta(self, name, tag):
         with open(self.root / name, 'rb') as file:
@@ -453,6 +514,129 @@ class Store:
             pinned = sum(name in self.pins for name in self.retired)
         return {'generation': generation, 'copied_bytes': sum(view.length for view in layouts.values()),
                 'pinned_segments': pinned, 'reclaimed_segments': removed}
+
+    def fork_copy(self, expected, target):
+        """Materialize an independent copy of the whole open version window.
+
+        The snapshot version is the source head at acceptance and must equal
+        ``expected``. The captured Directory objects and segment pins keep the
+        exact version bytes readable even if the source advances and compacts
+        while the request is paused at the fork barrier. Nothing is written to
+        the source directory and the source version is never advanced.
+        """
+        if type(target) is not str or not target:
+            raise Reject('invalid', 'target must be a non-empty directory path')
+        target_path = Path(target).expanduser()
+        if not target_path.is_absolute():
+            target_path = Path.cwd() / target_path
+        target_path = target_path.absolute()
+        if target_path.exists() or target_path.is_symlink():
+            raise Reject('conflict', 'target directory already exists')
+        if not target_path.parent.is_dir():
+            raise Reject('invalid', 'target parent directory does not exist')
+        key = str(target_path)
+        with self.fork_claim_lock:
+            if key in self.fork_claims:
+                raise Reject('conflict', 'a fork to this target is already in progress')
+            self.fork_claims.add(key)
+        pin_counts = Counter()
+        try:
+            with self.state:
+                if expected != self.version:
+                    raise Reject('conflict', 'expected version differs from head')
+                version = self.version
+                views = dict(self.versions)
+                if version not in views or not views:
+                    raise Reject('version_unavailable', 'source version window is empty')
+                # Strong references to the immutable layouts plus segment pins
+                # survive source compaction, WAL unlinking and reclaim.
+                for view in views.values():
+                    pin_counts.update(view.segments)
+                self.pins.update(pin_counts)
+            # Controlled pause point 1: snapshot chosen, target not visible.
+            for stage in FORK_PAUSE_STAGES:
+                self.barrier(stage)
+            # Pure planning and budget validation happen before the target
+            # directory is created, so a rejection leaves no residue.
+            plan = self._plan_fork_target(version, views)
+            try:
+                os.mkdir(target_path, 0o755)
+            except FileExistsError as exc:
+                raise Reject('conflict', 'target directory already exists') from exc
+            sync_directory(target_path.parent)
+            result = self._write_fork_target(target_path, version, views, plan)
+            # Controlled pause point 2: target is durable and published, the
+            # success response has not been sent yet.
+            for stage in FORK_COMMIT_STAGES:
+                self.barrier(stage)
+            return result
+        finally:
+            with self.state:
+                for name, count in pin_counts.items():
+                    self.pins[name] -= count
+                    if self.pins[name] <= 0:
+                        del self.pins[name]
+            self.reclaim()
+            with self.fork_claim_lock:
+                self.fork_claims.discard(key)
+
+    def _plan_fork_target(self, version, views):
+        """Compute the target layout and frames without touching the disk."""
+        generation = FORK_GENERATION
+        ordered = sorted(views)
+        # Plan mode never invokes the sink; only the size/rotation bookkeeping
+        # on the writer is used.
+        planner = SegmentWriter(object(), generation, {}, plan=True)
+        layouts = {}
+        for view_version in ordered:
+            view = views[view_version]
+            pieces = []
+            for offset in range(0, view.length, CHUNK):
+                size = min(CHUNK, view.length - offset)
+                pieces.append(planner.put(size))
+            layouts[view_version] = directory(generation, pieces)
+        checkpoint = frame(b'DBC1', encode(
+            [version, planner.ends, [layouts[v].pieces for v in ordered]]))
+        head = [generation, version, 0]
+        authority_size = HEADER.size + len(encode(head))
+        additions = dict(planner.ends)
+        additions[f'{generation}.cp'] = len(checkpoint)
+        additions[f'{generation}.wal'] = 0
+        additions['HEAD.tmp'] = authority_size
+        if len(additions) > FILES or sum(additions.values()) > DISK:
+            raise Reject('capacity', 'fork target managed file or byte budget exceeded')
+        if len(checkpoint) > META or authority_size > META:
+            raise Reject('capacity', 'fork target checkpoint or authority body exceeds limit')
+        return {'ordered': ordered, 'ends': dict(planner.ends), 'checkpoint': checkpoint,
+                'head': head}
+
+    def _write_fork_target(self, target, version, views, plan):
+        """Materialize the planned checkpoint store in the new target directory."""
+        target = Path(target)
+        generation = FORK_GENERATION
+        ordered = plan['ordered']
+        sink = _DirectorySink(target)
+        writer = SegmentWriter(sink, generation, {})
+        copied_bytes = 0
+        for view_version in ordered:
+            view = views[view_version]
+            for offset in range(0, view.length, CHUNK):
+                size = min(CHUNK, view.length - offset)
+                payload = self.read(view, offset, size)
+                writer.put(payload)
+                copied_bytes += len(payload)
+        if writer.ends != plan['ends']:
+            raise Corrupt('fork target layout diverged from plan')
+        write_file(target, f'{generation}.cp', plan['checkpoint'])
+        write_file(target, f'{generation}.wal', b'')
+        sync_directory(target)
+        publish_at(target, plan['head'])
+        sizes = inventory(target)
+        return {'version': version, 'length': views[version].length,
+                'target': str(target), 'generation': generation,
+                'versions': ordered, 'copied_bytes': copied_bytes,
+                'target_managed_bytes': sum(sizes.values()),
+                'target_managed_files': len(sizes)}
 
     def status(self):
         with self.state:

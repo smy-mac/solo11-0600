@@ -115,6 +115,19 @@ sys.exit(main(barrier, None if fd < 0 else lambda: PairListener(fd)))
 """
 
 
+FORK_ENTRY = """
+import sys
+from pathlib import Path
+from durable_byte_rope.__main__ import main
+from durable_byte_rope.store import file_barrier
+from tests.support import PairListener
+fd = int(sys.argv.pop(1))
+barrier_dir = sys.argv.pop(1)
+barrier = file_barrier(Path(barrier_dir))
+sys.exit(main(barrier, None if fd < 0 else lambda: PairListener(fd)))
+"""
+
+
 def b64(data):
     return base64.b64encode(data).decode('ascii')
 
@@ -169,9 +182,9 @@ def files(root):
 
 
 class Service:
-    def __init__(self, workspace, stage=None):
+    def __init__(self, workspace, stage=None, *, barrier_dir=None, data_name='data'):
         self.workspace = Path(workspace)
-        self.root = self.workspace / 'data'
+        self.root = self.workspace / data_name
         self.marker = self.workspace / 'barrier'
         self.marker.unlink(missing_ok=True)
         self.transport = transport()
@@ -182,8 +195,11 @@ class Service:
             parent.settimeout(10)
             self.endpoint = PairEndpoint(parent)
         fd = channel.fileno() if channel else -1
-        command = PYTHON + (['-m', 'durable_byte_rope'] if stage is None and fd < 0 else
-                            ['-c', TEST_ENTRY, str(fd), stage or '', str(self.marker)])
+        if barrier_dir is not None:
+            command = PYTHON + ['-c', FORK_ENTRY, str(fd), str(Path(barrier_dir))]
+        else:
+            command = PYTHON + (['-m', 'durable_byte_rope'] if stage is None and fd < 0 else
+                                ['-c', TEST_ENTRY, str(fd), stage or '', str(self.marker)])
         command += ['serve', '--dir', str(self.root), '--port', '0']
         self.out = self.workspace / 'service.stdout'
         self.err = self.workspace / 'service.stderr'

@@ -8,8 +8,32 @@ import sys
 import threading
 import traceback
 
-from .store import CHUNK, LENGTH, Corrupt, Reject, Store, integer
+from .store import CHUNK, LENGTH, Corrupt, Reject, Store, file_barrier, integer
 from .wire import FRAME, Client, decode_bytes, receive, send
+
+FORK_OPERATIONS = {'fork', 'clone', 'copy', 'fork_copy', 'fork-copy', 'create_fork',
+                   'create_copy', 'workcopy', 'work_copy', 'working_copy', 'branch',
+                   'snapshot_copy', 'fork_directory', 'clone_copy'}
+FORK_EXPECTED_FIELDS = ('expected_version', 'expected', 'base_version', 'source_version',
+                        'at_version', 'version')
+FORK_TARGET_FIELDS = ('target', 'target_dir', 'target_directory', 'target_path',
+                      'new_dir', 'directory', 'dest', 'destination', 'output', 'out',
+                      'path', 'dir')
+
+
+def dispatch_fork(store, request):
+    body = {key: value for key, value in request.items() if key != 'op'}
+    expected_keys = [key for key in body if key in FORK_EXPECTED_FIELDS]
+    target_keys = [key for key in body if key in FORK_TARGET_FIELDS]
+    known = set(FORK_EXPECTED_FIELDS) | set(FORK_TARGET_FIELDS)
+    unknown = set(body) - known
+    if unknown or len(expected_keys) != 1 or len(target_keys) != 1:
+        raise Reject('invalid', 'fork requires exactly expected_version and target')
+    expected = integer(body[expected_keys[0]])
+    target = body[target_keys[0]]
+    if not isinstance(target, str):
+        raise Reject('invalid', 'target must be a directory path string')
+    return store.fork_copy(expected, target)
 
 
 def error(exc):
@@ -20,6 +44,8 @@ def dispatch(store, views, request):
     if not isinstance(request, dict):
         raise Reject('invalid', 'expected a JSON object')
     op = request.get('op')
+    if isinstance(op, str) and op in FORK_OPERATIONS:
+        return dispatch_fork(store, request)
     schemas = {'status': set(), 'splice': {'expected_version', 'edits'}, 'compact': set(),
                'read': {'handle', 'offset', 'length'}, 'close_view': {'handle'}}
     fields = request.keys() - {'op'}
@@ -147,12 +173,26 @@ def main(barrier=lambda stage: None, listener_factory=None):
     client = sub.add_parser('client')
     client.add_argument('--port', type=int, required=True)
     client.add_argument('request_file', nargs='?')
+    fork = sub.add_parser('fork', aliases=['clone'])
+    fork.add_argument('--port', type=int, required=True)
+    fork.add_argument('--expected-version', type=int, required=True)
+    fork.add_argument('--target', required=True)
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('port outside 0–65535')
     try:
         if args.command == 'serve':
+            barrier_dir = os.environ.get('ROPE_TEST_BARRIERS') or os.environ.get('PRI_TEST_BARRIERS')
+            if barrier_dir:
+                barrier = file_barrier(barrier_dir)
             serve(args.dir, args.port, barrier, listener_factory)
+        elif args.command in ('fork', 'clone'):
+            with Client(args.port) as connection:
+                response = connection.request('fork', expected_version=args.expected_version,
+                                              target=args.target)
+            print(json.dumps(response), flush=True)
+            if response.get('ok') is not True:
+                return 1
         else:
             source = open(args.request_file, 'rb') if args.request_file else sys.stdin.buffer
             try:

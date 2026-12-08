@@ -27,6 +27,7 @@ Every message is an unsigned four-byte big-endian length followed by a UTF-8 JSO
 | --- | --- | --- |
 | `status` | None | `version`, `length`, `min_version`, `max_version`, `generation`, `committed_wal_bytes`, `managed_bytes`, `managed_files`, `active_views`, `pending_segments`, `pending_segment_bytes` |
 | `splice` | `expected_version`, `edits` with 1–16 objects containing `offset`, `delete_length`, `insert_b64` | `version`, `length` |
+| `fork` | `expected_version`, `target` (absolute path recommended; must not exist) | `version`, `length`, `target`, `generation`, `versions`, `copied_bytes`, `target_managed_bytes`, `target_managed_files` |
 | `open_view` | Optional `version`, defaulting to head | `version`, `length`, `handle`, `generation` |
 | `read` | `handle`, `offset`, `length` | `data_b64`, `generation` |
 | `close_view` | `handle` | No extra fields |
@@ -34,7 +35,27 @@ Every message is an unsigned four-byte big-endian length followed by a UTF-8 JSO
 
 Offsets are zero-based and deletion ranges are half-open. Each splice item addresses the intermediate sequence left by preceding items. Empty insertions and zero-length reads at EOF are allowed. A view can open any of the eight retained versions including head. Connection close releases all its views. Older handles survive window eviction until closed. Physical disk counters in `status` reflect files at the time of sampling and may include an in-progress reservation's writes.
 
-Errors carry `ok:false`, `error`, and usually `message`. `invalid` covers malformed fields or bounds, `frame_limit` covers invalid frame length, `conflict` covers stale expected versions, `version_unavailable` covers evicted or future versions, and `invalid_handle` covers unknown or foreign handles. `capacity` signals a resource ceiling. `busy` signals connection or mutation admission pressure. Invalid frame length or JSON ends the connection after the error. Ambiguous I/O failures stop the service and require reopening.
+Errors carry `ok:false`, `error`, and usually `message`. `invalid` covers malformed fields or bounds, `frame_limit` covers invalid frame length, `conflict` covers stale expected versions and an existing or in-progress target, `version_unavailable` covers evicted or future versions, and `invalid_handle` covers unknown or foreign handles. `capacity` signals a resource ceiling. `busy` signals connection or mutation admission pressure. Invalid frame length or JSON ends the connection after the error. Ambiguous I/O failures stop the service and require reopening.
+
+## Forking a working copy
+
+The `fork` operation asks a running source service to materialize an independent, editable copy of its currently open version window at a caller-specified source version:
+
+```sh
+printf '%s\n' '{"op":"fork","expected_version":60,"target":"/path/to/new-copy"}' |
+  python3 -B -m durable_byte_rope client --port "$PORT"
+python3 -B -m durable_byte_rope fork --port "$PORT" --expected-version 60 --target /path/to/new-copy
+```
+
+Semantics:
+
+- The request is accepted only when `expected_version` equals the source head under the same state check used by `splice`; a stale expected version returns `conflict` and creates nothing.
+- The copy starts from that accepted head and inherits the **entire window that could newly be opened at that instant** (the eight retained versions, e.g. `53..60`). Every copied version keeps its number, length and all bytes; the success response lists the inherited `versions`.
+- The source version, WAL and files are not modified by a fork. The handler pins the snapshot's immutable segment references and keeps strong references to its layouts, so the copy remains correct if the source advances, compacts or evicts versions while the request is in flight (for example at a test barrier).
+- `target` must not already exist; an existing path (including a non-empty directory or symlink) is rejected with `conflict` and its contents are never touched. Concurrent forks against the same target on one source service are serialized by an in-process claim and the atomic exclusive `mkdir`; at most one succeeds. A fork to a different target is independent.
+- The target is written as a standard generation-1 checkpoint store (`1.cp`, `1.wal`, `1-*.seg`, `HEAD`) with the same framed records, checksums and durability sequence as compaction. It obeys the same managed file/byte budgets (reservation against the 512 MiB ceiling and 2048 files; chunk/segment limits). After the success response it is opened with the ordinary `serve --dir <target>` entry, works without any access to the source directory, and accepts its own splices, views and compactions.
+- The copy writes only the final target files (no full-size staging duplicate); for the seed workload's eight 2 MiB versions the peak target-plus-temp length is about 16.0 MiB, under the 20 MiB acceptance ceiling.
+- Test controllers can pause the fork at two points through the existing barrier hook: `fork_snapshot` (aliases `fork_selected`, `fork_before_target`, `fork_before`, `fork`, …) after the snapshot is pinned and before the target directory is created, and `fork_committed` (aliases `fork_after_publish`, `fork_after`, `fork_complete`, …) after the target HEAD is durable but before the success reply. Setting `ROPE_TEST_BARRIERS` (or `PRI_TEST_BARRIERS`) to a directory enables the file-controlled protocol used by the acceptance harness: arm `<stage>.arm`, wait for `<stage>.entered`, then create `<stage>.release`.
 
 ## Storage and recovery
 
@@ -58,7 +79,10 @@ The durability contract depends on a local filesystem that supports file `fsync`
 ```sh
 python3 -B -m unittest discover -v
 python3 -B tools/verify_baseline.py
+python3 -B tools/verify_fork.py
 ```
+
+`tests/test_fork.py` covers the fork contract in the offline regression: normal window copy with exact version numbers and bytes plus independent restart and divergent edits, stale-version and existing-target rejection without mutation, concurrent forks to one new target (exactly one success), the seed-64127 round-7 controlled pause (v60 snapshot while rounds 8–9 advance the source to v68 and evict v60; the released target still reads 53–60) with the 20 MiB peak file-length budget, and SIGKILL recovery at the pre-target and post-commit boundaries (target absent and re-forkable after the first; durable 53–60 target plus explicit re-fork rejection after the second). `tools/verify_fork.py` runs the same seed workload as `verify_baseline.py` through one functional acceptance, one warmup and three measured independent-directory rounds (one edit connection, two read connections, one fork connection; each round asserts all rounds-8/9 success responses precede barrier release and records the sampled target/temp byte peak), the two SIGKILL replays, and prints the machine-readable `systems-fork-acceptance-v1` report as its last stdout line (`--keep` retains the work root).
 
 The baseline compiles the package into a temporary directory, runs the correctness and fault suite, and uses fresh directories and service processes for one warmup and three measured rounds. The last stdout line is the machine-readable `systems-baseline-v1` report, with complete test stdout/stderr and the source, input, and report digests. The raw run also emits subprocess diagnostics. Each measured lifecycle peak comes from a direct `wait4` of the individual service PID. The reported peak is the largest of those three values. The mixed-phase throughput includes the wave coordination and three compactions. Per-round p95 latencies measure complete request/response exchanges.
 
