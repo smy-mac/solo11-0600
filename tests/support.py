@@ -115,6 +115,30 @@ sys.exit(main(barrier, None if fd < 0 else lambda: PairListener(fd)))
 """
 
 
+CONTROLLED_ENTRY = """
+import sys, time
+from pathlib import Path
+from durable_byte_rope.__main__ import main
+from tests.support import PairListener
+fd = int(sys.argv.pop(1))
+gate_dir = Path(sys.argv.pop(1))
+gate_stage = sys.argv.pop(1)
+reached = gate_dir / 'reached'
+release = gate_dir / 'release'
+armed = gate_dir / 'armed'
+def barrier(stage):
+    if stage == gate_stage and armed.exists():
+        reached.write_text(stage)
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if release.exists():
+                return
+            time.sleep(0.005)
+        raise RuntimeError('controlled gate release deadline at ' + stage)
+sys.exit(main(barrier, None if fd < 0 else lambda: PairListener(fd)))
+"""
+
+
 def b64(data):
     return base64.b64encode(data).decode('ascii')
 
@@ -126,6 +150,51 @@ def edits_wire(edits):
 
 def splice(client, version, edits):
     return client.request('splice', expected_version=version, edits=edits_wire(edits))
+
+
+def group_wire(batches):
+    return [edits_wire(batch) for batch in batches]
+
+
+def commit_group(client, version, batches, op='commit_group'):
+    return client.request(op, expected_version=version, batches=group_wire(batches))
+
+
+def oracle_group(data, batches):
+    for batch in batches:
+        data = oracle(data, batch)
+    return data
+
+
+class Gate:
+    """Cross-process controlled barrier for a service barrier stage.
+
+    The service only stops at ``stage`` while the ``armed`` file exists.
+    Reaching the barrier creates ``reached``; the controller then performs
+    its checks and creates ``release`` to let the mutation finish.
+    """
+
+    def __init__(self, workspace, stage='group_before'):
+        self.dir = Path(workspace) / 'gate'
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.stage = stage
+        self.armed = self.dir / 'armed'
+        self.reached = self.dir / 'reached'
+        self.release = self.dir / 'release'
+        self.reset()
+
+    def arm(self):
+        self.armed.write_text(self.stage)
+
+    def wait_reached(self, service, timeout=20):
+        service.wait_until(self.reached.exists, f'gate {self.stage}', timeout=timeout)
+
+    def release_gate(self):
+        self.release.write_text('go')
+
+    def reset(self):
+        for path in (self.armed, self.reached, self.release):
+            path.unlink(missing_ok=True)
 
 
 def oracle(data, edits):
@@ -167,13 +236,34 @@ def files(root):
     return result
 
 
+def managed_sizes(root):
+    """Actual on-disk lengths of managed files (candidate/temp included)."""
+    from durable_byte_rope.store import FILE
+    result = {}
+    for path in Path(root).iterdir():
+        if not FILE.fullmatch(path.name):
+            continue
+        try:
+            if path.is_file():
+                result[path.name] = path.stat().st_size
+        except FileNotFoundError:
+            # A temp authority file can be renamed away while sampling.
+            continue
+    return result
+
+
+def managed_total(root):
+    return sum(managed_sizes(root).values())
+
+
 
 class Service:
-    def __init__(self, workspace, stage=None):
+    def __init__(self, workspace, stage=None, gate=None):
         self.workspace = Path(workspace)
         self.root = self.workspace / 'data'
         self.marker = self.workspace / 'barrier'
         self.marker.unlink(missing_ok=True)
+        self.gate = gate
         self.transport = transport()
         self.endpoint = None
         channel = None
@@ -182,8 +272,13 @@ class Service:
             parent.settimeout(10)
             self.endpoint = PairEndpoint(parent)
         fd = channel.fileno() if channel else -1
-        command = PYTHON + (['-m', 'durable_byte_rope'] if stage is None and fd < 0 else
-                            ['-c', TEST_ENTRY, str(fd), stage or '', str(self.marker)])
+        if gate is not None:
+            entry = ['-c', CONTROLLED_ENTRY, str(fd), str(gate.dir), gate.stage]
+        elif stage is None and fd < 0:
+            entry = ['-m', 'durable_byte_rope']
+        else:
+            entry = ['-c', TEST_ENTRY, str(fd), stage or '', str(self.marker)]
+        command = PYTHON + entry
         command += ['serve', '--dir', str(self.root), '--port', '0']
         self.out = self.workspace / 'service.stdout'
         self.err = self.workspace / 'service.stderr'

@@ -58,6 +58,11 @@ def decode_bytes(value):
     return data
 
 
+def edit_message(offset, delete_length, data):
+    return {'offset': offset, 'delete_length': delete_length,
+            'insert_b64': base64.b64encode(data).decode('ascii')}
+
+
 class Client:
     def __init__(self, port):
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=TIMEOUT)
@@ -65,6 +70,18 @@ class Client:
     def request(self, op, **fields):
         send(self.socket, {'op': op, **fields})
         return receive(self.socket)
+
+    def splice(self, expected_version, edits):
+        return self.request('splice', expected_version=expected_version,
+                            edits=[edit_message(offset, delete, data)
+                                   for offset, delete, data in edits])
+
+    def commit_group(self, expected_version, batches, op='commit_group'):
+        """Submit 1–4 ordered batches (each a list of (offset, delete, bytes))."""
+        return self.request(op, expected_version=expected_version,
+                            batches=[[edit_message(offset, delete, data)
+                                      for offset, delete, data in batch]
+                                     for batch in batches])
 
     def __enter__(self):
         return self

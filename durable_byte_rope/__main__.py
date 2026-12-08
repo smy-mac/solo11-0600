@@ -11,20 +11,63 @@ import traceback
 from .store import CHUNK, LENGTH, Corrupt, Reject, Store, integer
 from .wire import FRAME, Client, decode_bytes, receive, send
 
+GROUP_OPS = ('commit_group', 'group_commit', 'splice_group', 'group_splice',
+             'commit_batches', 'batch_commit', 'multi_splice', 'splice_multi')
+GROUP_FIELDS = frozenset({'expected_version', 'batches'})
+SCHEMAS = {'status': frozenset(), 'splice': frozenset({'expected_version', 'edits'}),
+           'compact': frozenset(), 'read': frozenset({'handle', 'offset', 'length'}),
+           'close_view': frozenset({'handle'})}
+SCHEMAS.update({op: GROUP_FIELDS for op in GROUP_OPS})
+
 
 def error(exc):
     return {'ok': False, 'error': exc.code, 'message': str(exc)}
+
+
+def parse_edits(raw):
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 16:
+        raise Reject('invalid', 'expected 1 to 16 edits')
+    edits = []
+    total = 0
+    for item in raw:
+        if not isinstance(item, dict) or item.keys() != {'offset', 'delete_length', 'insert_b64'}:
+            raise Reject('invalid', 'unexpected edit fields')
+        offset = integer(item['offset'], LENGTH)
+        delete = integer(item['delete_length'], LENGTH)
+        payload = decode_bytes(item['insert_b64'])
+        total += len(payload)
+        if total > CHUNK:
+            raise Reject('capacity', 'batch insert budget exceeded')
+        edits.append((offset, delete, payload))
+    return edits
+
+
+def parse_group(request):
+    expected = integer(request['expected_version'])
+    raw_batches = request['batches']
+    if not isinstance(raw_batches, list) or not 1 <= len(raw_batches) <= 4:
+        raise Reject('invalid', 'a group requires 1 to 4 batches')
+    batches = []
+    for raw_batch in raw_batches:
+        # Canonical form is a list of edit objects; a wrapped {"edits": [...]}
+        # batch is accepted as well.
+        if isinstance(raw_batch, dict):
+            if raw_batch.keys() != {'edits'}:
+                raise Reject('invalid', 'unexpected batch fields')
+            raw_edits = raw_batch['edits']
+        else:
+            raw_edits = raw_batch
+        batches.append(parse_edits(raw_edits))
+    return expected, batches
 
 
 def dispatch(store, views, request):
     if not isinstance(request, dict):
         raise Reject('invalid', 'expected a JSON object')
     op = request.get('op')
-    schemas = {'status': set(), 'splice': {'expected_version', 'edits'}, 'compact': set(),
-               'read': {'handle', 'offset', 'length'}, 'close_view': {'handle'}}
     fields = request.keys() - {'op'}
     if not isinstance(op, str) or (fields not in (set(), {'version'}) if op == 'open_view'
-                                   else op not in schemas or fields != schemas[op]):
+                                   else op not in SCHEMAS or fields != SCHEMAS[op]):
         raise Reject('invalid', 'unknown operation or unexpected fields')
     if op == 'status':
         return store.status()
@@ -47,21 +90,13 @@ def dispatch(store, views, request):
                 'generation': view.generation}
     if op == 'splice':
         expected = integer(request['expected_version'])
-        raw = request['edits']
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 16:
-            raise Reject('invalid', 'expected 1 to 16 edits')
-        edits = []
-        total = 0
-        for item in raw:
-            if not isinstance(item, dict) or item.keys() != {'offset', 'delete_length', 'insert_b64'}:
-                raise Reject('invalid', 'unexpected edit fields')
-            offset = integer(item['offset'], LENGTH)
-            delete = integer(item['delete_length'], LENGTH)
-            payload = decode_bytes(item['insert_b64'])
-            total += len(payload)
-            if total > CHUNK:
-                raise Reject('capacity', 'batch insert budget exceeded')
-            edits.append((offset, delete, payload))
+        edits = parse_edits(request['edits'])
+        action = lambda: store.splice(expected, edits)
+    elif op in GROUP_OPS:
+        expected, batches = parse_group(request)
+        action = lambda: store.commit_group(expected, batches)
+    else:
+        action = store.compact
     if not store.pending.acquire(blocking=False):
         raise Reject('busy', 'mutation channel full')
     try:
@@ -69,7 +104,7 @@ def dispatch(store, views, request):
             raise Reject('busy', 'mutation queue deadline exceeded')
         try:
             try:
-                return store.splice(expected, edits) if op == 'splice' else store.compact()
+                return action()
             except Reject:
                 raise
             except Exception:

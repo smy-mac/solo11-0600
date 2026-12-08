@@ -325,7 +325,9 @@ class Store:
 
     @staticmethod
     def trim(versions):
-        if len(versions) > WINDOW:
+        # A group publication can add several versions at once, so evict
+        # every oldest version beyond the retained window.
+        while len(versions) > WINDOW:
             del versions[min(versions)]
 
     def reserve(self, additions, ceiling):
@@ -369,6 +371,67 @@ class Store:
             self.versions[version] = view
             self.trim(self.versions)
         return {'version': version, 'length': view.length}
+
+    def commit_group(self, expected, batches):
+        """Atomically commit 1–4 consecutive edit batches as one group.
+
+        Every batch is fully planned against the head view (and the
+        intermediate views produced by earlier batches) before any byte is
+        written.  The group is published by a single HEAD advance whose WAL
+        end covers all batch frames; recovery therefore replays the whole
+        group or none of it.  In-memory visibility flips for all group
+        versions in one critical section.
+        """
+        if expected != self.version:
+            raise Reject('conflict', 'expected version differs from head')
+        count = len(batches)
+        if not 1 <= count <= 4:
+            raise Reject('invalid', 'a group contains 1 to 4 batches')
+        if self.version + count > MAX_ID:
+            raise Reject('capacity', 'version exhausted')
+        planner = SegmentWriter(self, self.generation, self.ends, plan=True)
+        view = self.versions[self.version]
+        planned = []
+        wal_frames = []
+        for batch_index, edits in enumerate(batches):
+            encoded = []
+            for offset, delete, payload in edits:
+                piece = planner.put(len(payload)) if payload else None
+                view = apply(view, offset, delete, piece)
+                encoded.append([offset, delete, piece])
+            version = self.version + batch_index + 1
+            wal_frames.append(frame(b'DBW1', encode([version, encoded])))
+            planned.append((version, view))
+        wal_blob = b''.join(wal_frames)
+        end = self.wal_end + len(wal_blob)
+        if end > WAL:
+            raise Reject('capacity', 'WAL limit reached, compact required')
+        head = [self.generation, self.version + count, end]
+        wal_name = f'{self.generation}.wal'
+        additions = {name: size - self.ends.get(name, 0) for name, size in planner.ends.items()}
+        self.reserve({**additions, wal_name: len(wal_blob),
+                      'HEAD.tmp': HEADER.size + len(encode(head))}, APPEND)
+        writer = SegmentWriter(self, self.generation, self.ends)
+        for edits in batches:
+            for _, _, payload in edits:
+                if payload:
+                    writer.put(payload)
+        self.sync_dir()
+        self.write(wal_name, wal_blob, self.wal_end)
+        self.sync_dir()
+        self.barrier('group_before')
+        self.publish(head)
+        self.barrier('group_after')
+        results = [{'version': version, 'length': batch_view.length}
+                    for version, batch_view in planned]
+        with self.state:
+            self.version, self.wal_end, self.ends = self.version + count, end, writer.ends
+            for version, batch_view in planned:
+                self.versions[version] = batch_view
+            self.trim(self.versions)
+        return {'results': results, 'versions': [item['version'] for item in results],
+                'lengths': [item['length'] for item in results],
+                'version': self.version, 'length': results[-1]['length']}
 
     def read(self, view, offset, length):
         integer(offset, view.length)
