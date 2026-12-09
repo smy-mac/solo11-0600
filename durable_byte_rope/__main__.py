@@ -65,11 +65,18 @@ def dispatch(store, views, request):
     if not store.pending.acquire(blocking=False):
         raise Reject('busy', 'mutation channel full')
     try:
+        if op == 'compact':
+            try:
+                return store.compact()
+            except Reject:
+                raise
+            except Exception:
+                fatal()
         if not store.mutator.acquire(timeout=10):
             raise Reject('busy', 'mutation queue deadline exceeded')
         try:
             try:
-                return store.splice(expected, edits) if op == 'splice' else store.compact()
+                return store.splice(expected, edits)
             except Reject:
                 raise
             except Exception:

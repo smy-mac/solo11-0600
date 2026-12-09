@@ -114,6 +114,29 @@ def barrier(stage):
 sys.exit(main(barrier, None if fd < 0 else lambda: PairListener(fd)))
 """
 
+GATED_TEST_ENTRY = """
+import os, sys, time
+from durable_byte_rope.__main__ import main
+from tests.support import PairListener
+fd = int(sys.argv.pop(1))
+gates = {}
+for item in sys.argv.pop(1).split(','):
+    if item:
+        stage, path = item.split('=', 1)
+        gates[stage] = path
+def barrier(stage):
+    path = gates.get(stage)
+    if path:
+        with open(path, 'x') as marker:
+            marker.write(stage)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and os.path.exists(path):
+            time.sleep(0.005)
+        if os.path.exists(path):
+            raise RuntimeError('test gate was never released: ' + stage)
+sys.exit(main(barrier, None if fd < 0 else lambda: PairListener(fd)))
+"""
+
 
 def b64(data):
     return base64.b64encode(data).decode('ascii')
@@ -169,11 +192,15 @@ def files(root):
 
 
 class Service:
-    def __init__(self, workspace, stage=None):
+    def __init__(self, workspace, stage=None, gates=None):
         self.workspace = Path(workspace)
         self.root = self.workspace / 'data'
         self.marker = self.workspace / 'barrier'
         self.marker.unlink(missing_ok=True)
+        self.gates = gates or {}
+        self.gate_paths = {stage: self.workspace / f'gate-{stage}' for stage in self.gates}
+        for path in self.gate_paths.values():
+            path.unlink(missing_ok=True)
         self.transport = transport()
         self.endpoint = None
         channel = None
@@ -182,8 +209,12 @@ class Service:
             parent.settimeout(10)
             self.endpoint = PairEndpoint(parent)
         fd = channel.fileno() if channel else -1
-        command = PYTHON + (['-m', 'durable_byte_rope'] if stage is None and fd < 0 else
-                            ['-c', TEST_ENTRY, str(fd), stage or '', str(self.marker)])
+        if self.gates:
+            spec = ','.join(f'{stage}={path}' for stage, path in self.gate_paths.items())
+            command = PYTHON + ['-c', GATED_TEST_ENTRY, str(fd), spec]
+        else:
+            command = PYTHON + (['-m', 'durable_byte_rope'] if stage is None and fd < 0 else
+                                ['-c', TEST_ENTRY, str(fd), stage or '', str(self.marker)])
         command += ['serve', '--dir', str(self.root), '--port', '0']
         self.out = self.workspace / 'service.stdout'
         self.err = self.workspace / 'service.stderr'
@@ -216,6 +247,17 @@ class Service:
                 break
             time.sleep(.01)
         raise AssertionError(f'PID {self.pid} failed at {phase}: {self.err.read_text()}')
+
+    def wait_gate(self, stage, timeout=30):
+        self.wait_until(self.gate_paths[stage].exists, f'gate {stage}', timeout)
+
+    def release_gate(self, stage):
+        self.gate_paths[stage].unlink()
+
+    def drain_gates(self, stages, timeout=30):
+        for stage in stages:
+            self.wait_gate(stage, timeout)
+            self.release_gate(stage)
 
     def ready(self):
         self.wait_until(lambda: '\n' in self.out.read_text(), 'startup')

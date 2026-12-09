@@ -129,6 +129,7 @@ class SegmentWriter:
         self.ends = dict(ends)
         self.index = max((int(name.split('-')[1].split('.')[0]) for name in ends), default=0)
         self.plan = plan
+        self.payload_total = 0
 
     def put(self, payload):
         size = payload if self.plan else len(payload)
@@ -139,6 +140,7 @@ class SegmentWriter:
             name = f'{self.generation}-{self.index}.seg'
             start = 0
         self.ends[name] = start + HEADER.size + size
+        self.payload_total += size
         if not self.plan:
             self.store.write(name, frame(b'DBR1', payload), start)
         return name, start + HEADER.size, size
@@ -150,7 +152,8 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.barrier = barrier
         self.state = threading.Lock()
-        self.mutator = threading.Lock()
+        self.mutator = threading.RLock()
+        self.compact_gate = threading.Lock()
         self.pending = threading.BoundedSemaphore(9)
         self.pins = Counter()
         self.views = 0
@@ -416,43 +419,126 @@ class Store:
                 self.reclaiming.difference_update(removed)
         return len(removed)
 
-    def compact(self):
-        generation = self.generation + 1
-        if generation > MAX_ID:
-            raise Reject('capacity', 'generation exhausted')
-        planner = SegmentWriter(self, generation, {}, plan=True)
-        layouts = {}
-        for version, view in self.versions.items():
+    def compact_catchup(self, generation, layouts, writer):
+        if writer.ends:
+            writer.index += 1
+        for version, view in tuple(sorted(self.versions.items())):
+            if version in layouts:
+                continue
             layouts[version] = directory(generation, (
-                planner.put(min(CHUNK, view.length - offset)) for offset in range(0, view.length, CHUNK)))
-        cp = frame(b'DBC1', encode([self.version, planner.ends, [view.pieces for view in layouts.values()]]))
-        head = [generation, self.version, 0]
-        self.reserve({**planner.ends, f'{generation}.cp': len(cp), f'{generation}.wal': 0,
-                      'HEAD.tmp': HEADER.size + len(encode(head))}, DISK)
-        writer = SegmentWriter(self, generation, {})
-        for view in self.versions.values():
-            for offset in range(0, view.length, CHUNK):
                 writer.put(self.read(view, offset, min(CHUNK, view.length - offset)))
-        self.write(f'{generation}.cp', cp)
-        self.write(f'{generation}.wal', b'')
+                for offset in range(0, view.length, CHUNK)))
+        return writer
+
+    def discard_candidate(self, generation):
+        for path in self.root.glob(f'{generation}-*.seg'):
+            path.unlink()
+        (self.root / f'{generation}.cp').unlink(missing_ok=True)
+        (self.root / f'{generation}.wal').unlink(missing_ok=True)
+        (self.root / 'HEAD.tmp').unlink(missing_ok=True)
         self.sync_dir()
-        self.barrier('compact_before')
-        self.publish(head)
-        self.barrier('compact_after')
-        previous = self.generation
-        with self.state:
-            self.retired.update(self.ends)
-            self.generation, self.wal_end = generation, 0
-            self.versions, self.ends = layouts, writer.ends
-        (self.root / f'{previous}.wal').unlink(missing_ok=True)
-        if previous:
-            (self.root / f'{previous}.cp').unlink()
-        self.sync_dir()
-        removed = self.reclaim()
-        with self.state:
-            pinned = sum(name in self.pins for name in self.retired)
-        return {'generation': generation, 'copied_bytes': sum(view.length for view in layouts.values()),
-                'pinned_segments': pinned, 'reclaimed_segments': removed}
+
+    def compact_discard(self, generation, referenced):
+        removed = []
+        dropped_payload = 0
+        for path in self.root.glob(f'{generation}-*.seg'):
+            if path.name not in referenced:
+                dropped_payload += self.segment_payload(path)
+                path.unlink()
+                removed.append(path.name)
+        if removed:
+            self.sync_dir()
+        return removed, dropped_payload
+
+    @staticmethod
+    def segment_payload(path):
+        total = 0
+        with open(path, 'rb') as file:
+            end = path.stat().st_size
+            while file.tell() < end:
+                file.seek(4, 1)
+                size = int.from_bytes(file.read(4), 'big')
+                total += size
+                file.seek(HEADER.size - 8 + size, 1)
+        return total
+
+    def compact(self):
+        with self.compact_gate:
+            generation = self.generation + 1
+            if generation > MAX_ID:
+                raise Reject('capacity', 'generation exhausted')
+            with self.state:
+                snapshot = tuple(sorted(self.versions.items()))
+            planner = SegmentWriter(self, generation, {}, plan=True)
+            layouts = {}
+            for version, view in snapshot:
+                layouts[version] = directory(generation, (
+                    planner.put(min(CHUNK, view.length - offset)) for offset in range(0, view.length, CHUNK)))
+            cp = frame(b'DBC1', encode([self.version, planner.ends,
+                                        [view.pieces for view in layouts.values()]]))
+            head = [generation, self.version, 0]
+            self.reserve({**planner.ends, f'{generation}.cp': len(cp), f'{generation}.wal': 0,
+                          'HEAD.tmp': HEADER.size + len(encode(head))}, DISK)
+            writer = SegmentWriter(self, generation, {})
+            for _, view in snapshot:
+                for offset in range(0, view.length, CHUNK):
+                    writer.put(self.read(view, offset, min(CHUNK, view.length - offset)))
+            self.barrier('compact_before')
+            if not self.mutator.acquire(timeout=10):
+                self.discard_candidate(generation)
+                raise Reject('busy', 'compaction publication deadline exceeded')
+            published = False
+            try:
+                writer = self.compact_catchup(generation, layouts, writer)
+                version = self.version
+                window = tuple(sorted(v for v in self.versions if v >= version - WINDOW + 1))
+                if len(window) > WINDOW or window[-1] != version or \
+                        window[0] != version - len(window) + 1 or \
+                        any(v not in layouts for v in window):
+                    raise AssertionError('compaction window gap')
+                live = tuple((v, layouts[v]) for v in window)
+                referenced = {name for _, view in live for name in view.segments}
+                discarded, dropped_payload = self.compact_discard(generation, referenced)
+                final_ends = {name: end for name, end in writer.ends.items()
+                              if name in referenced}
+                cp = frame(b'DBC1', encode([version, final_ends,
+                                            [view.pieces for _, view in live]]))
+                head = [generation, version, 0]
+                sizes = self.inventory()
+                growth = {name: end - sizes.get(name, 0) for name, end in final_ends.items()
+                          if end > sizes.get(name, 0)}
+                self.reserve({**growth, f'{generation}.cp': len(cp), f'{generation}.wal': 0,
+                              'HEAD.tmp': HEADER.size + len(encode(head))}, DISK)
+                self.write(f'{generation}.cp', cp)
+                self.write(f'{generation}.wal', b'')
+                self.sync_dir()
+                self.publish(head)
+                published = True
+                self.barrier('compact_after')
+                previous = self.generation
+                with self.state:
+                    self.retired.update(self.ends)
+                    self.generation, self.wal_end = generation, 0
+                    self.versions, self.ends = dict(live), final_ends
+                (self.root / f'{previous}.wal').unlink(missing_ok=True)
+                if previous:
+                    (self.root / f'{previous}.cp').unlink()
+                self.sync_dir()
+            except BaseException:
+                if not published:
+                    self.discard_candidate(generation)
+                raise
+            else:
+                caught_up = sum(view.length for v, view in live if v not in dict(snapshot))
+                copied = writer.payload_total
+            finally:
+                self.mutator.release()
+            removed = self.reclaim()
+            with self.state:
+                pinned = sum(name in self.pins for name in self.retired)
+            return {'generation': generation, 'copied_bytes': copied,
+                    'caught_up_bytes': caught_up, 'dropped_candidate_bytes': dropped_payload,
+                    'pinned_segments': pinned, 'reclaimed_segments': removed}
 
     def status(self):
         with self.state:
