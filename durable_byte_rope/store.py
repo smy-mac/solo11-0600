@@ -24,7 +24,14 @@ DISK = 512 * MIB
 APPEND = 352 * MIB
 WINDOW = 8
 MAX_ID = (1 << 53) - 1
-FILE = re.compile(r'HEAD(?:\.tmp)?|[0-9]{1,16}\.(?:wal|cp)|[0-9]{1,16}-[0-9]{1,9}\.seg')
+RP_FILE = 'RP'
+RP_TMP = 'RP.tmp'
+RP_TAG = b'DBP1'
+WAL_IMAGE_TAG = b'DBW2'
+RP_LIMIT = 32
+RP_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
+SEGMENT_NAME_RE = re.compile(r'^[0-9]{1,16}-(?:0|[1-9][0-9]{0,8})\.seg$')
+FILE = re.compile(r'HEAD(?:\.tmp)?|RP(?:\.tmp)?|[0-9]{1,16}\.(?:wal|cp)|[0-9]{1,16}-[0-9]{1,9}\.seg')
 HEADER = struct.Struct('>4sI32s')
 
 
@@ -66,6 +73,69 @@ def unpack(file, tag, stop, limit):
         return payload
     except (ValueError, struct.error) as exc:
         raise Corrupt(f'{file.name}:{position}: {exc}') from exc
+
+
+def read_frame(file, tags, stop, limit):
+    """Read one framed record whose magic must be one of ``tags``."""
+    position = file.tell()
+    try:
+        if stop - position < HEADER.size:
+            raise ValueError('truncated header')
+        magic, size, digest = HEADER.unpack(file.read(HEADER.size))
+        if magic not in tags or size > limit or size > stop - file.tell():
+            raise ValueError('invalid format or length')
+        payload = file.read(size)
+        if len(payload) != size or hashlib.sha256(payload).digest() != digest:
+            raise ValueError('payload checksum or length mismatch')
+        return magic, payload
+    except (ValueError, struct.error) as exc:
+        raise Corrupt(f'{file.name}:{position}: {exc}') from exc
+
+
+@dataclass(frozen=True)
+class RecoveryPoint:
+    name: str
+    version: int
+    length: int
+    pieces: tuple
+
+    @property
+    def segments(self):
+        return {piece[0] for piece in self.pieces}
+
+    def to_json(self):
+        return {'name': self.name, 'version': self.version, 'length': self.length,
+                'pieces': [list(piece) for piece in self.pieces]}
+
+
+def recovery_point_from_json(item):
+    if not isinstance(item, dict) or set(item) != {'name', 'version', 'length', 'pieces'}:
+        raise ValueError('invalid recovery point record')
+    name = item['name']
+    if not isinstance(name, str) or not RP_NAME_RE.fullmatch(name):
+        raise ValueError('invalid recovery point name')
+    version = integer(item['version'])
+    length = integer(item['length'], LENGTH)
+    raw_pieces = item['pieces']
+    if not isinstance(raw_pieces, list) or len(raw_pieces) > PIECES:
+        raise ValueError('invalid recovery point pieces')
+    pieces = []
+    total = 0
+    for piece in raw_pieces:
+        if not isinstance(piece, list) or len(piece) != 3:
+            raise ValueError('invalid recovery point piece')
+        seg_name, start, size = piece
+        if not isinstance(seg_name, str) or not SEGMENT_NAME_RE.fullmatch(seg_name):
+            raise ValueError('invalid recovery point segment identifier')
+        integer(start, SEGMENT)
+        integer(size, CHUNK)
+        if not size:
+            raise ValueError('empty recovery point piece')
+        total += size
+        pieces.append((seg_name, start, size))
+    if total != length:
+        raise ValueError('recovery point length mismatch')
+    return RecoveryPoint(name, version, length, tuple(pieces))
 
 
 @dataclass(frozen=True)
@@ -156,6 +226,7 @@ class Store:
         self.views = 0
         self.retired = set()
         self.reclaiming = set()
+        self.recovery_points = {}
         self.lock = open(self.root / 'LOCK', 'ab')
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -273,7 +344,22 @@ class Store:
                 with open(self.root / wal_name, 'rb') as file:
                     while file.tell() < wal_end:
                         context = f'{wal_name}:{file.tell()}'
-                        v, edits = json.loads(unpack(file, b'DBW1', wal_end, 16384))
+                        magic, body = read_frame(file, (b'DBW1', WAL_IMAGE_TAG), wal_end, 16384)
+                        record = json.loads(body)
+                        if magic == WAL_IMAGE_TAG:
+                            v, raw_pieces = record
+                            if integer(v) != base + 1 or not isinstance(raw_pieces, list) or len(raw_pieces) > PIECES:
+                                raise ValueError('invalid image WAL record')
+                            pieces = []
+                            for piece in raw_pieces:
+                                name, start, size = piece
+                                self.validate_append_piece(name, start, size, ends, generation)
+                                pieces.append((name, start, size))
+                            versions[v] = directory(generation, pieces)
+                            self.trim(versions)
+                            base = v
+                            continue
+                        v, edits = record
                         if integer(v) != base + 1 or not 1 <= len(edits) <= 16:
                             raise ValueError('invalid WAL version or batch')
                         view = versions[base]
@@ -281,25 +367,18 @@ class Store:
                         for offset, delete, piece in edits:
                             if piece is not None:
                                 name, start, size = piece
-                                self.segment_name(name, generation)
                                 integer(size, CHUNK)
                                 inserted += size
-                                if not size or inserted > CHUNK or integer(start, SEGMENT) != ends.get(name, 0) + HEADER.size or start + size > SEGMENT:
-                                    raise ValueError('invalid segment append reference')
-                                try:
-                                    with open(self.root / name, 'rb') as segment:
-                                        segment.seek(start - HEADER.size)
-                                        if len(unpack(segment, b'DBR1', start + size, CHUNK)) != size:
-                                            raise Corrupt(f'{name}:{start}: record length mismatch')
-                                except OSError as exc:
-                                    raise Corrupt(f'{name}:{start}: {exc}') from exc
-                                ends[name] = start + size
+                                if not size or inserted > CHUNK:
+                                    raise ValueError('invalid batch insert budget')
+                                self.validate_append_piece(name, start, size, ends, generation)
                             view = apply(view, offset, delete, piece)
                         versions[v] = view
                         self.trim(versions)
                         base = v
             if base != version:
                 raise ValueError('published version differs from replay')
+            rps, rp_segments = self.load_recovery_points(sizes)
         except (ValueError, KeyError, TypeError, OSError, Reject, RecursionError) as exc:
             raise Corrupt(f'{context}: {exc}') from exc
         keep = {'HEAD': sizes['HEAD'], **ends}
@@ -307,6 +386,10 @@ class Store:
             keep[wal_name] = wal_end
         if generation:
             keep[f'{generation}.cp'] = sizes[f'{generation}.cp']
+        if RP_FILE in sizes:
+            keep[RP_FILE] = sizes[RP_FILE]
+        for name in rp_segments:
+            keep.setdefault(name, sizes.get(name, 0))
         for name, size in sizes.items():
             if name not in keep:
                 (self.root / name).unlink()
@@ -317,6 +400,58 @@ class Store:
         self.sync_dir()
         self.generation, self.version, self.wal_end = generation, version, wal_end
         self.versions, self.ends = versions, ends
+        self.recovery_points = rps
+        for rp in rps.values():
+            self.pins.update(rp.segments)
+
+    def validate_append_piece(self, name, start, size, ends, generation):
+        self.segment_name(name, generation)
+        integer(size, CHUNK)
+        if not size or integer(start, SEGMENT) != ends.get(name, 0) + HEADER.size or start + size > SEGMENT:
+            raise ValueError('invalid segment append reference')
+        try:
+            with open(self.root / name, 'rb') as segment:
+                segment.seek(start - HEADER.size)
+                if len(unpack(segment, b'DBR1', start + size, CHUNK)) != size:
+                    raise Corrupt(f'{name}:{start}: record length mismatch')
+        except OSError as exc:
+            raise Corrupt(f'{name}:{start}: {exc}') from exc
+        ends[name] = start + size
+
+    def load_recovery_points(self, sizes):
+        if RP_FILE not in sizes:
+            return {}, set()
+        catalog = self.read_meta(RP_FILE, RP_TAG)
+        points = catalog.get('points') if isinstance(catalog, dict) else None
+        if not isinstance(points, list) or len(points) > RP_LIMIT:
+            raise ValueError('invalid recovery point catalog')
+        rps = {}
+        segments = set()
+        for item in points:
+            rp = recovery_point_from_json(item)
+            if rp.name in rps:
+                raise ValueError('duplicate recovery point in catalog')
+            for name, start, size in rp.pieces:
+                if name not in sizes:
+                    raise Corrupt(f'{name}:{start}: recovery point segment missing')
+                try:
+                    with open(self.root / name, 'rb') as segment:
+                        segment.seek(start - HEADER.size)
+                        if len(unpack(segment, b'DBR1', start + size, CHUNK)) != size:
+                            raise Corrupt(f'{name}:{start}: recovery point record mismatch')
+                except OSError as exc:
+                    raise Corrupt(f'{name}:{start}: {exc}') from exc
+                segments.add(name)
+            rps[rp.name] = rp
+        return rps, segments
+
+    def publish_recovery_catalog(self, points):
+        body = encode({'points': [rp.to_json() for rp in points]})
+        if HEADER.size + len(body) > META:
+            raise Reject('capacity', 'recovery point catalog exceeds metadata limit')
+        self.write(RP_TMP, frame(RP_TAG, body))
+        os.replace(self.root / RP_TMP, self.root / RP_FILE)
+        self.sync_dir()
 
     @staticmethod
     def segment_name(name, generation):
@@ -369,6 +504,104 @@ class Store:
             self.versions[version] = view
             self.trim(self.versions)
         return {'version': version, 'length': view.length}
+
+    @staticmethod
+    def check_rp_name(name):
+        if not isinstance(name, str) or not RP_NAME_RE.fullmatch(name):
+            raise Reject('invalid', 'recovery point name must be 1–64 characters from [A-Za-z0-9_.-] and start alphanumeric')
+        return name
+
+    def create_recovery_point(self, name, expected):
+        if expected != self.version:
+            raise Reject('conflict', 'expected version differs from head')
+        self.check_rp_name(name)
+        with self.state:
+            if name in self.recovery_points:
+                raise Reject('recovery_point_exists', f'recovery point {name!r} already exists')
+            if len(self.recovery_points) >= RP_LIMIT:
+                raise Reject('capacity', 'recovery point limit reached')
+            view = self.versions[self.version]
+            rp = RecoveryPoint(name, self.version, view.length, tuple(view.pieces))
+            points = [*self.recovery_points.values(), rp]
+        body = encode({'points': [item.to_json() for item in points]})
+        self.reserve({RP_TMP: HEADER.size + len(body)}, DISK)
+        self.barrier('rp_create_before')
+        self.publish_recovery_catalog(points)
+        self.barrier('rp_create_after')
+        with self.state:
+            self.recovery_points[name] = rp
+            self.pins.update(rp.segments)
+        return {'name': name, 'version': rp.version, 'length': rp.length}
+
+    def delete_recovery_point(self, name):
+        self.check_rp_name(name)
+        with self.state:
+            rp = self.recovery_points.get(name)
+            if rp is None:
+                raise Reject('recovery_point_not_found', f'no recovery point named {name!r}')
+            points = [item for item in self.recovery_points.values() if item.name != name]
+        body = encode({'points': [item.to_json() for item in points]})
+        self.reserve({RP_TMP: HEADER.size + len(body)}, DISK)
+        self.barrier('rp_delete_before')
+        self.publish_recovery_catalog(points)
+        self.barrier('rp_delete_after')
+        with self.state:
+            self.recovery_points.pop(name, None)
+            for seg_name in rp.segments:
+                self.pins[seg_name] -= 1
+                if not self.pins[seg_name]:
+                    del self.pins[seg_name]
+        reclaimed = self.reclaim()
+        return {'name': name, 'reclaimed_segments': reclaimed}
+
+    def restore_recovery_point(self, name, expected):
+        if expected != self.version:
+            raise Reject('conflict', 'expected version differs from head')
+        if self.version == MAX_ID:
+            raise Reject('capacity', 'version exhausted')
+        self.check_rp_name(name)
+        with self.state:
+            rp = self.recovery_points.get(name)
+            if rp is None:
+                raise Reject('recovery_point_not_found', f'no recovery point named {name!r}')
+        source = directory(0, rp.pieces)
+        planner = SegmentWriter(self, self.generation, self.ends, plan=True)
+        layout = []
+        for offset in range(0, rp.length, CHUNK):
+            layout.append(planner.put(min(CHUNK, rp.length - offset)))
+        view = directory(self.generation, layout)
+        version = self.version + 1
+        wal = frame(WAL_IMAGE_TAG, encode([version, [list(piece) for piece in view.pieces]]))
+        end = self.wal_end + len(wal)
+        if end > WAL:
+            raise Reject('capacity', 'WAL limit reached, compact required')
+        head = [self.generation, version, end]
+        wal_name = f'{self.generation}.wal'
+        additions = {seg_name: size - self.ends.get(seg_name, 0)
+                     for seg_name, size in planner.ends.items()}
+        additions[wal_name] = len(wal)
+        additions['HEAD.tmp'] = HEADER.size + len(encode(head))
+        self.reserve(additions, DISK)
+        writer = SegmentWriter(self, self.generation, self.ends)
+        for offset in range(0, rp.length, CHUNK):
+            length = min(CHUNK, rp.length - offset)
+            writer.put(self.read(source, offset, length))
+        self.sync_dir()
+        self.write(wal_name, wal, self.wal_end)
+        self.sync_dir()
+        self.barrier('rp_restore_before')
+        self.publish(head)
+        self.barrier('rp_restore_after')
+        with self.state:
+            self.version, self.wal_end, self.ends = version, end, writer.ends
+            self.versions[version] = view
+            self.trim(self.versions)
+        return {'version': version, 'length': view.length, 'recovery_point': name}
+
+    def list_recovery_points(self):
+        with self.state:
+            return [{'name': rp.name, 'version': rp.version, 'length': rp.length}
+                    for rp in self.recovery_points.values()]
 
     def read(self, view, offset, length):
         integer(offset, view.length)
@@ -457,9 +690,13 @@ class Store:
     def status(self):
         with self.state:
             sizes = self.inventory()
+            rp_segments = {name for rp in self.recovery_points.values() for name in rp.segments}
             return {'version': self.version, 'length': self.versions[self.version].length,
                     'min_version': min(self.versions), 'max_version': self.version,
                     'generation': self.generation, 'committed_wal_bytes': self.wal_end,
                     'managed_bytes': sum(sizes.values()), 'managed_files': len(sizes),
                     'active_views': self.views, 'pending_segments': len(self.retired),
-                    'pending_segment_bytes': sum(sizes.get(name, 0) for name in self.retired)}
+                    'pending_segment_bytes': sum(sizes.get(name, 0) for name in self.retired),
+                    'recovery_points': len(self.recovery_points),
+                    'recovery_point_versions': sorted(rp.version for rp in self.recovery_points.values()),
+                    'recovery_pinned_segments': len(rp_segments)}

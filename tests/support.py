@@ -114,6 +114,28 @@ def barrier(stage):
 sys.exit(main(barrier, None if fd < 0 else lambda: PairListener(fd)))
 """
 
+HOLD_ENTRY = """
+import os, sys, time
+from durable_byte_rope.__main__ import main
+from tests.support import PairListener
+fd = int(sys.argv.pop(1))
+stage_to_hold = sys.argv.pop(1)
+reached_marker = sys.argv.pop(1)
+release_file = sys.argv.pop(1)
+hold_seconds = float(sys.argv.pop(1))
+def barrier(stage):
+    if stage == stage_to_hold:
+        with open(reached_marker, 'x') as output:
+            output.write(stage)
+        deadline = time.monotonic() + hold_seconds
+        while time.monotonic() < deadline:
+            if os.path.exists(release_file):
+                return
+            time.sleep(0.01)
+        raise RuntimeError('hold barrier timed out at ' + stage)
+sys.exit(main(barrier, None if fd < 0 else lambda: PairListener(fd)))
+"""
+
 
 def b64(data):
     return base64.b64encode(data).decode('ascii')
@@ -169,11 +191,17 @@ def files(root):
 
 
 class Service:
-    def __init__(self, workspace, stage=None):
+    def __init__(self, workspace, stage=None, hold=None, hold_seconds=60):
         self.workspace = Path(workspace)
         self.root = self.workspace / 'data'
         self.marker = self.workspace / 'barrier'
         self.marker.unlink(missing_ok=True)
+        self.hold_stage = hold
+        self.reached = self.workspace / f'hold-{hold}.reached' if hold else None
+        self.release = self.workspace / f'hold-{hold}.release' if hold else None
+        if hold:
+            self.reached.unlink(missing_ok=True)
+            self.release.unlink(missing_ok=True)
         self.transport = transport()
         self.endpoint = None
         channel = None
@@ -182,8 +210,19 @@ class Service:
             parent.settimeout(10)
             self.endpoint = PairEndpoint(parent)
         fd = channel.fileno() if channel else -1
-        command = PYTHON + (['-m', 'durable_byte_rope'] if stage is None and fd < 0 else
-                            ['-c', TEST_ENTRY, str(fd), stage or '', str(self.marker)])
+        if hold:
+            entry = HOLD_ENTRY
+            entry_args = [str(fd), hold, str(self.reached), str(self.release), str(hold_seconds)]
+        elif stage is None and fd < 0:
+            entry = None
+            entry_args = None
+        else:
+            entry = TEST_ENTRY
+            entry_args = [str(fd), stage or '', str(self.marker)]
+        if entry is None:
+            command = PYTHON + ['-m', 'durable_byte_rope']
+        else:
+            command = PYTHON + ['-c', entry, *entry_args]
         command += ['serve', '--dir', str(self.root), '--port', '0']
         self.out = self.workspace / 'service.stdout'
         self.err = self.workspace / 'service.stderr'
@@ -197,7 +236,16 @@ class Service:
         self.pid = self.process.pid
         self.status = None
         self.usage = None
-        print(f'service PID {self.pid} stage={stage or "normal"} transport={self.transport}', flush=True)
+        print(f'service PID {self.pid} stage={stage or "-"} hold={hold or "-"} '
+              f'transport={self.transport}', flush=True)
+
+    def wait_hold_reached(self, timeout=15):
+        self.wait_until(self.reached.exists, f'hold barrier {self.hold_stage}')
+
+    def release_hold(self):
+        if self.release is None:
+            raise AssertionError('service was not started in hold mode')
+        self.release.write_text('go')
 
     def reap(self):
         if self.status is None:

@@ -16,18 +16,34 @@ def error(exc):
     return {'ok': False, 'error': exc.code, 'message': str(exc)}
 
 
+# Alternative names accepted for the recovery-point operations. The canonical
+# wire names are the recovery_point ones documented in README.md.
+OP_ALIASES = {'create_snapshot': 'create_recovery_point',
+               'restore_snapshot': 'restore_recovery_point',
+               'delete_snapshot': 'delete_recovery_point',
+               'list_snapshots': 'list_recovery_points'}
+
+
 def dispatch(store, views, request):
     if not isinstance(request, dict):
         raise Reject('invalid', 'expected a JSON object')
     op = request.get('op')
+    if isinstance(op, str) and op in OP_ALIASES:
+        op = OP_ALIASES[op]
     schemas = {'status': set(), 'splice': {'expected_version', 'edits'}, 'compact': set(),
-               'read': {'handle', 'offset', 'length'}, 'close_view': {'handle'}}
+               'read': {'handle', 'offset', 'length'}, 'close_view': {'handle'},
+               'create_recovery_point': {'name', 'expected_version'},
+               'restore_recovery_point': {'name', 'expected_version'},
+               'delete_recovery_point': {'name'},
+               'list_recovery_points': set()}
     fields = request.keys() - {'op'}
     if not isinstance(op, str) or (fields not in (set(), {'version'}) if op == 'open_view'
                                    else op not in schemas or fields != schemas[op]):
         raise Reject('invalid', 'unknown operation or unexpected fields')
     if op == 'status':
         return store.status()
+    if op == 'list_recovery_points':
+        return {'recovery_points': store.list_recovery_points()}
     if op == 'open_view':
         version, view = store.open_view(integer(request['version']) if 'version' in request else None)
         handle = secrets.token_hex(16)
@@ -62,6 +78,20 @@ def dispatch(store, views, request):
             if total > CHUNK:
                 raise Reject('capacity', 'batch insert budget exceeded')
             edits.append((offset, delete, payload))
+        mutation = lambda: store.splice(expected, edits)
+    elif op == 'compact':
+        mutation = store.compact
+    elif op == 'create_recovery_point':
+        rp_name = request['name']
+        rp_expected = integer(request['expected_version'])
+        mutation = lambda: store.create_recovery_point(rp_name, rp_expected)
+    elif op == 'restore_recovery_point':
+        rp_name = request['name']
+        rp_expected = integer(request['expected_version'])
+        mutation = lambda: store.restore_recovery_point(rp_name, rp_expected)
+    else:  # delete_recovery_point
+        rp_name = request['name']
+        mutation = lambda: store.delete_recovery_point(rp_name)
     if not store.pending.acquire(blocking=False):
         raise Reject('busy', 'mutation channel full')
     try:
@@ -69,7 +99,7 @@ def dispatch(store, views, request):
             raise Reject('busy', 'mutation queue deadline exceeded')
         try:
             try:
-                return store.splice(expected, edits) if op == 'splice' else store.compact()
+                return mutation()
             except Reject:
                 raise
             except Exception:

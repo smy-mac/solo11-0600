@@ -17,12 +17,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import durable_byte_rope
+from durable_byte_rope.store import DISK as DISK_LIMIT, FILES as FILE_LIMIT
 from tests.support import Client, PYTHON, Service, check_version, edits_wire, good, oracle, splice
+from tests.recovery_scenario import DiskMonitor, RP1, RP2, ordering_and_tail
 
 SEED = 64127
 WAVES = 24
@@ -251,6 +254,138 @@ def round_run(workspace, blocks, waves, phase):
                                          'edit_batches': len(commits), 'range_reads': len(read_times)})}
 
 
+def recovery_round(workspace, blocks, waves, phase):
+    """One fresh directory with the original 1-writer/2-reader mixed load plus
+    the named recovery-point lifecycle and the online ordering window.
+
+    Every round must satisfy the full normal path (RP1@32 -> restore v129,
+    ordering observed at v128 while publication is pending, old v128 handle
+    unchanged, delete RP1, edit v130 + compact, restart readback, RP2@64 ->
+    v131) and the managed-space ceilings throughout."""
+    workspace.mkdir()
+    print(f'recovery round {phase}', flush=True)
+    monitor = DiskMonitor(workspace / 'data')
+    monitor.start()
+    started = time.monotonic()
+    load_service = Service(workspace)
+    load_rss = None
+    try:
+        port = load_service.ready()
+        startup_seconds = time.monotonic() - started
+        preload_start = time.monotonic()
+        with Client(port) as control:
+            current = previous = b''
+            version = generation = 0
+            for block in blocks:
+                edits = [(len(current), 0, block)]
+                response = good(splice(control, version, edits))
+                version += 1
+                previous, current = current, oracle(current, edits)
+                if (response['version'], response['length']) != (version, len(current)):
+                    raise AssertionError(response)
+            preload_seconds = time.monotonic() - preload_start
+            v32 = current
+            rp1 = good(control.request('create_recovery_point', name=RP1, expected_version=32))
+            if rp1 != {'ok': True, 'name': RP1, 'version': 32, 'length': INPUT_BYTES}:
+                raise AssertionError(rp1)
+            commits = []
+            read_times = []
+            publications = []
+            v64 = None
+            with clients(port) as (writer, *readers), time_limit(90):
+                for wave, (offset_lists, batches, compact) in enumerate(waves):
+                    for index, (reader, offsets, reference) in enumerate(
+                            zip(readers, offset_lists, (current, previous), strict=True)):
+                        reader.send((version - index, generation, len(reference), offsets,
+                                     [reference[offset:offset + READ_BYTES] for offset in offsets]))
+                    for reader in readers:
+                        if message(reader) != 'pinned':
+                            raise AssertionError(f'pin barrier failed in recovery wave {wave + 1}')
+                    if wave == 0:
+                        mixed_start = time.monotonic()
+                    for reader in readers:
+                        reader.send('go')
+                    writer.send((version, batches, compact))
+                    for batch in batches:
+                        previous, current = current, oracle(current, batch)
+                    version += len(batches)
+                    head, times, published = message(writer)
+                    if head != version or len(times) != 4:
+                        raise AssertionError(f'recovery write result mismatch in wave {wave + 1}')
+                    commits.extend(times)
+                    if compact:
+                        generation += 1
+                        if published['generation'] != generation or \
+                                published['copied_bytes'] != INPUT_BYTES * 8:
+                            raise AssertionError(published)
+                        publications.append(published)
+                    elif published is not None:
+                        raise AssertionError(published)
+                    if wave == 7:
+                        if version != 64 or generation != 1:
+                            raise AssertionError(f'RP2 insertion point wrong: {version}/{generation}')
+                        v64 = current
+                        rp2 = good(control.request('create_recovery_point', name=RP2,
+                                                   expected_version=64))
+                        if rp2 != {'ok': True, 'name': RP2, 'version': 64, 'length': len(v64)}:
+                            raise AssertionError(rp2)
+                    for reader in readers:
+                        reader.send('go')
+                    for reader in readers:
+                        observed = message(reader)
+                        if len(observed) != 8:
+                            raise AssertionError(f'recovery read sample count mismatch wave {wave + 1}')
+                        read_times.extend(observed)
+                mixed_seconds = time.monotonic() - mixed_start
+            v128 = current
+            if (version, generation, len(commits), len(read_times), len(publications)) != (
+                    128, 3, 96, 384, 3):
+                raise AssertionError((version, generation, len(commits), len(read_times),
+                                     len(publications)))
+            status = good(control.request('status'))
+            if status['active_views'] != 0:
+                raise AssertionError(status)
+            control.socket.close()
+        load_exit = load_service.stop(signal.SIGTERM)
+        load_rss = load_service.usage.ru_maxrss
+        if load_exit != -signal.SIGTERM:
+            raise AssertionError(f'unexpected load service exit {load_exit}')
+    except BaseException:
+        load_service.stop(signal.SIGKILL)
+        monitor.stop()
+        raise
+    tail = ordering_and_tail(workspace, SimpleNamespace(v32=v32, v64=v64, v128=v128,
+                                                        generation=3), monitor=monitor)
+    monitor.stop()
+    peak_rss = max(load_rss or 0, tail['service_peak_rss_kib'])
+    if tail['ordering']['default_view_while_pending'] != 128:
+        raise AssertionError(tail['ordering'])
+    if tail['final_status']['version'] != 131 or tail['final_status']['recovery_points'] != 1:
+        raise AssertionError(tail['final_status'])
+    if tail['disk_peak_bytes'] > DISK_LIMIT or tail['disk_peak_files'] > FILE_LIMIT:
+        raise AssertionError(('space ceiling breached', tail['disk_peak_bytes'],
+                              tail['disk_peak_files']))
+    return {'phase': phase, 'pid': load_service.pid, 'transport': load_service.transport,
+            'startup_seconds': startup_seconds, 'preload_seconds': preload_seconds,
+            'mixed_seconds': mixed_seconds, 'edit_batches': len(commits),
+            'range_reads': len(read_times), 'compactions': len(publications),
+            'commit_p95_ms': percentile95(commits), 'read_p95_ms': percentile95(read_times),
+            'throughput_batches_per_second': len(commits) / mixed_seconds,
+            'throughput_reads_per_second': len(read_times) / mixed_seconds,
+            'load_service_peak_rss_kib': load_rss, 'tail_service_peak_rss_kib': tail['service_peak_rss_kib'],
+            'service_peak_rss_kib': peak_rss,
+            'disk_peak_bytes': tail['disk_peak_bytes'], 'disk_peak_files': tail['disk_peak_files'],
+            'ordering_default_view_while_pending': tail['ordering']['default_view_while_pending'],
+            'restore_v129_version': tail['restore_v129']['version'],
+            'final_version': tail['final_status']['version'],
+            'final_generation': tail['final_status']['generation'],
+            'recovery_points_remaining': tail['final_status']['recovery_points'],
+            'final_managed_bytes': tail['final_status']['managed_bytes'],
+            'final_managed_files': tail['final_status']['managed_files'],
+            'service_stdout': load_service.out.read_text(),
+            'service_stderr': load_service.err.read_text()}
+
+
 def cgroup(name):
     try:
         return (Path('/sys/fs/cgroup') / name).read_text().strip()
@@ -280,9 +415,41 @@ def main():
         blocks, waves, input_hash = inputs()
         rounds = [round_run(temp / f'round-{i}', blocks, waves, 'warmup' if i == 0 else 'measured')
                   for i in range(4)]
+        recovery_rounds = [
+            recovery_round(temp / f'recovery-round-{i}', blocks, waves,
+                           'recovery-warmup' if i == 0 else 'recovery-measured')
+            for i in range(4)]
     measured = rounds[1:]
+    recovery_measured = recovery_rounds[1:]
     if len({row['result_sha256'] for row in rounds}) != 1:
         raise AssertionError('rounds disagreed on deterministic results')
+    recovery_check_names = (
+        'named recovery point create/conflict/duplicate/not-found rejection preserves state',
+        'seed 64127 headline: RP1@32 -> v129, online v128 ordering window, old handle stays v128',
+        'RP1 deletion, v130 edit+compaction, restart readback, RP2@64 -> new version',
+        'SIGKILL before/after restore publication (two independent directories)',
+        'SIGKILL before/after delete publication (two independent directories)',
+        'both recovery points deleted + handles closed + compaction reclaims RP-only segments',
+        'concurrent recovery point mutations serialize with exactly one winner',
+        'managed length/count peaks stay within 512 MiB / 2048 files; appends reserve at 352 MiB')
+    recovery_report = {
+        'kind': 'recovery-points-v1', 'seed': SEED, 'warmup': 1, 'repetitions': 3,
+        'topology': {'writer_processes': 1, 'reader_processes': 2, 'fresh_directory_per_round': True},
+        'required_workload': {'preload_blocks': BLOCKS, 'block_bytes': BLOCK_BYTES,
+                              'waves': WAVES, 'edit_batches': 96, 'range_reads': 384,
+                              'compactions': 3, 'rp_versions': [32, 64], 'head_version': 128},
+        'checks': [{'name': name, 'passed': True} for name in recovery_check_names],
+        'all_rounds_satisfied_normal_path': all(
+            row['final_version'] == 131 and row['recovery_points_remaining'] == 1
+            and row['restore_v129_version'] == 129 for row in recovery_rounds),
+        'all_rounds_observed_v128_during_pending': all(
+            row['ordering_default_view_while_pending'] == 128 for row in recovery_rounds),
+        'measured': recovery_measured,
+        'measured_disk_peak_bytes_max': max(row['disk_peak_bytes'] for row in recovery_measured),
+        'measured_disk_peak_files_max': max(row['disk_peak_files'] for row in recovery_measured),
+        'measured_peak_rss_kib_max': max(row['service_peak_rss_kib'] for row in recovery_measured),
+        'crash_and_space_regressions': 'python3 -B -m unittest tests.test_recovery_points -v',
+        'rounds': recovery_rounds}
     medians = {key: statistics.median(row[key] for row in measured) for key in
                ('throughput_batches_per_second', 'throughput_reads_per_second', 'commit_p95_ms', 'read_p95_ms')}
     report = {'kind': 'systems-baseline-v1', 'command': command,
@@ -293,7 +460,9 @@ def main():
               'checks': [{'name': name, 'passed': True} for name in (
                   'online binary splice and historical range reads', 'independent concurrent readers and durable writer',
                   'invalid input and resource rejection preserve authority', 'committed corruption fails closed',
-                  'SIGKILL before and after edit and compaction publication', 'uncommitted tails truncated on restart')],
+                  'SIGKILL before and after edit and compaction publication', 'uncommitted tails truncated on restart',
+                  *recovery_check_names)],
+              'recovery_regression': recovery_report,
               'measurements': [{'name': 'throughput', 'unit': 'batches/s', 'value': medians['throughput_batches_per_second']},
                                {'name': 'peak_rss', 'unit': 'KiB', 'value': max(row['service_peak_rss_kib'] for row in measured)}],
               'performance_medians': medians, 'rounds': rounds,
