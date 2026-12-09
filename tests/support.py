@@ -99,14 +99,32 @@ class PairListener:
 
 
 TEST_ENTRY = """
-import sys, time
+import os, sys, time
 from durable_byte_rope.__main__ import main
 from tests.support import PairListener
 fd = int(sys.argv.pop(1))
-stage_to_stop = sys.argv.pop(1)
+mode = sys.argv.pop(1)
+stage_or_stages = sys.argv.pop(1)
 marker = sys.argv.pop(1)
+pause_limit = int(sys.argv.pop(1))
+pause_stages = set(stage_or_stages.split(',')) if mode == 'pause' else set()
+stage_to_stop = stage_or_stages if mode == 'kill' else ''
+pause_count = 0
 def barrier(stage):
-    if stage == stage_to_stop:
+    global pause_count
+    if mode == 'pause':
+        if stage in pause_stages and pause_count < pause_limit:
+            pause_count += 1
+            with open(marker, 'x') as output:
+                output.write(stage)
+            resume = marker + '.resume'
+            deadline = time.monotonic() + 300
+            while not os.path.exists(resume):
+                if time.monotonic() > deadline:
+                    raise RuntimeError('fault controller failed to resume ' + stage)
+                time.sleep(0.01)
+            os.unlink(marker)
+    elif stage == stage_to_stop:
         with open(marker, 'x') as output:
             output.write(stage)
         time.sleep(20)
@@ -169,11 +187,13 @@ def files(root):
 
 
 class Service:
-    def __init__(self, workspace, stage=None):
+    def __init__(self, workspace, stage=None, pause=False, pause_stages=(), pause_limit=10 ** 9):
         self.workspace = Path(workspace)
         self.root = self.workspace / 'data'
         self.marker = self.workspace / 'barrier'
+        self.resume = self.workspace / 'barrier.resume'
         self.marker.unlink(missing_ok=True)
+        self.resume.unlink(missing_ok=True)
         self.transport = transport()
         self.endpoint = None
         channel = None
@@ -182,9 +202,14 @@ class Service:
             parent.settimeout(10)
             self.endpoint = PairEndpoint(parent)
         fd = channel.fileno() if channel else -1
-        command = PYTHON + (['-m', 'durable_byte_rope'] if stage is None and fd < 0 else
-                            ['-c', TEST_ENTRY, str(fd), stage or '', str(self.marker)])
-        command += ['serve', '--dir', str(self.root), '--port', '0']
+        mode = 'pause' if pause else 'kill'
+        stage_arg = ','.join(pause_stages) if pause else (stage or '')
+        serve_args = ['serve', '--dir', str(self.root), '--port', '0']
+        if not pause and stage is None and fd < 0:
+            command = PYTHON + ['-m', 'durable_byte_rope'] + serve_args
+        else:
+            command = (PYTHON + ['-c', TEST_ENTRY, str(fd), mode, stage_arg, str(self.marker),
+                                 str(pause_limit)] + serve_args)
         self.out = self.workspace / 'service.stdout'
         self.err = self.workspace / 'service.stderr'
         try:
@@ -216,6 +241,14 @@ class Service:
                 break
             time.sleep(.01)
         raise AssertionError(f'PID {self.pid} failed at {phase}: {self.err.read_text()}')
+
+    def wait_paused(self):
+        self.wait_until(self.marker.exists, 'controlled pause')
+
+    def resume_barrier(self):
+        self.resume.touch()
+        self.wait_until(lambda: self.reap() is not None or not self.marker.exists(), 'resume')
+        self.resume.unlink(missing_ok=True)
 
     def ready(self):
         self.wait_until(lambda: '\n' in self.out.read_text(), 'startup')

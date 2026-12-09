@@ -21,13 +21,20 @@ def dispatch(store, views, request):
         raise Reject('invalid', 'expected a JSON object')
     op = request.get('op')
     schemas = {'status': set(), 'splice': {'expected_version', 'edits'}, 'compact': set(),
-               'read': {'handle', 'offset', 'length'}, 'close_view': {'handle'}}
+               'read': {'handle', 'offset', 'length'}, 'close_view': {'handle'},
+               'catchup_enable': {'version'}, 'catchup_pull': set(), 'catchup_ack': {'version'}}
     fields = request.keys() - {'op'}
     if not isinstance(op, str) or (fields not in (set(), {'version'}) if op == 'open_view'
                                    else op not in schemas or fields != schemas[op]):
         raise Reject('invalid', 'unknown operation or unexpected fields')
     if op == 'status':
         return store.status()
+    if op.startswith('catchup_'):
+        if op == 'catchup_enable':
+            return store.enable_catchup(integer(request['version']))
+        if op == 'catchup_pull':
+            return store.pull_catchup()
+        return store.ack_catchup(integer(request['version']))
     if op == 'open_view':
         version, view = store.open_view(integer(request['version']) if 'version' in request else None)
         handle = secrets.token_hex(16)
